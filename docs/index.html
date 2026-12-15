@@ -65,6 +65,57 @@
   .btn-success:hover { background: #047857; }
   .btn-danger { background: transparent; border-color: #7f1d1d; color: #fca5a5; padding: 4px 8px; }
 
+  .suite-bar {
+    background: #111827;
+    border-bottom: 1px solid var(--line);
+    padding: 7px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    font-size: 12px;
+  }
+  .suite-step {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .suite-step:hover { border-color: var(--accent); color: var(--text); }
+  .suite-step.active {
+    background: rgba(37, 99, 235, 0.18);
+    border-color: var(--accent);
+    color: #60a5fa;
+  }
+  .suite-arrow { color: var(--muted); user-select: none; }
+  .import-banner {
+    max-width: 1400px;
+    margin: 14px auto 0;
+    padding: 10px 14px;
+    border-radius: 8px;
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    background: rgba(16, 185, 129, 0.14);
+    color: #a7f3d0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12.5px;
+  }
+  .import-banner.error {
+    border-color: rgba(239, 68, 68, 0.5);
+    background: rgba(239, 68, 68, 0.14);
+    color: #fecaca;
+  }
+  .import-banner[hidden] { display: none; }
+
   .workspace {
     display: grid; grid-template-columns: 460px 1fr; gap: 20px;
     max-width: 1440px; margin: 0 auto; padding: 20px;
@@ -178,7 +229,7 @@
   @page { size: A4; margin: 12mm; }
   @media print {
     body { background: #fff; color: #000; }
-    .topbar, .editor, .ledger-panel, .footer-bar { display: none !important; }
+    .topbar, .suite-bar, .import-banner, .editor, .ledger-panel, .footer-bar { display: none !important; }
     .workspace { display: block; padding: 0; margin: 0; max-width: none; }
     .sheet { box-shadow: none; border: none; border-radius: 0; padding: 0; min-height: auto; }
   }
@@ -203,6 +254,16 @@
       <button class="btn" id="btn-download-html" type="button">Download HTML</button>
     </div>
   </header>
+
+  <nav class="suite-bar" aria-label="Freelancer 3-Piece Offline Suite">
+    <a class="suite-step" href="https://zoupeng-ai.github.io/contractlens/" target="_blank" rel="noopener">Step 1 · ContractLens (Audit Contract)</a>
+    <span class="suite-arrow" aria-hidden="true">→</span>
+    <a class="suite-step" href="https://zoupeng-ai.github.io/workproof/" target="_blank" rel="noopener">Step 2 · WorkProof (Git Proof-of-Delivery)</a>
+    <span class="suite-arrow" aria-hidden="true">→</span>
+    <span class="suite-step active" aria-current="page">Step 3 · InvoiceCraft (Multi-Currency Invoice)</span>
+  </nav>
+
+  <div id="workproof-import-banner" class="import-banner" role="status" aria-live="polite" hidden></div>
 
   <main class="workspace">
     <section class="editor" aria-label="Invoice Editor">
@@ -750,14 +811,139 @@
     downloadFile('invoicecraft-ledger-backup.json', JSON.stringify(ledger, null, 2), 'application/json');
   });
 
-  // Boot with realistic cross-border sample
+  // Safe client-side `#workproof=<base64url-json>` hash handoff decoder (zero server uploads)
+  function parseWorkProofHash(hash) {
+    if (typeof hash !== 'string') return null;
+    const raw = hash.trim().replace(/^#/, '');
+    if (!raw.startsWith('workproof=')) return null;
+    const token = raw.slice('workproof='.length);
+    if (!token || token.length > 16384) throw new RangeError('WorkProof handoff exceeds 16 KiB limit.');
+    if (!/^[A-Za-z0-9_-]+$/.test(token)) throw new Error('WorkProof handoff contains invalid base64url characters.');
+    const padded = token.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (token.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const parsed = JSON.parse(text);
+    const hasForbidden = (v, d = 0) => {
+      if (d > 8 || !v || typeof v !== 'object') return false;
+      if (Array.isArray(v)) return v.some((x) => hasForbidden(x, d + 1));
+      if (Object.prototype.hasOwnProperty.call(v, '__proto__') || Object.prototype.hasOwnProperty.call(v, 'constructor') || Object.prototype.hasOwnProperty.call(v, 'prototype')) return true;
+      return Object.values(v).some((x) => hasForbidden(x, d + 1));
+    };
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || hasForbidden(parsed)) {
+      throw new Error('Malformed or unsafe WorkProof handoff payload.');
+    }
+    if (parsed.v !== 1 || parsed.schema !== 'invoicecraft-workproof/v1') {
+      throw new Error('Unsupported WorkProof handoff schema.');
+    }
+    const clean = (v, max) => (typeof v === 'string' ? v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, '').trim().slice(0, max) : '');
+    const allowedCur = new Set(['USD', 'CNY', 'EUR', 'HKD']);
+    const currency = clean(parsed.currency, 8).toUpperCase();
+    if (!allowedCur.has(currency)) throw new Error('Unsupported currency in WorkProof handoff.');
+    const language = parsed.language === 'zh' ? 'zh' : parsed.language === 'en' ? 'en' : null;
+    if (!language) throw new Error('Invalid language in WorkProof handoff.');
+    const status = ['DRAFT', 'UNPAID', 'PAID'].includes(clean(parsed.status || 'DRAFT', 16).toUpperCase())
+      ? clean(parsed.status || 'DRAFT', 16).toUpperCase()
+      : 'DRAFT';
+    const today = new Date().toISOString().slice(0, 10);
+    const issueDate = /^\d{4}-\d{2}-\d{2}$/.test(clean(parsed.issueDate, 10)) ? clean(parsed.issueDate, 10) : today;
+    const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(clean(parsed.dueDate, 10)) ? clean(parsed.dueDate, 10) : issueDate;
+    if (!Array.isArray(parsed.items) || parsed.items.length === 0 || parsed.items.length > 50) {
+      throw new Error('WorkProof handoff must include 1 to 50 line items.');
+    }
+    const items = parsed.items.map((it) => {
+      if (!it || typeof it !== 'object' || Array.isArray(it)) throw new Error('Invalid line item.');
+      const description = clean(it.description, 300);
+      if (!description) throw new Error('Empty line item description.');
+      const quantity = Number(it.quantity);
+      const unitPrice = Number(it.unitPrice);
+      if (!Number.isFinite(quantity) || quantity < 0 || quantity > 10000) throw new Error('Invalid line item quantity.');
+      if (!Number.isFinite(unitPrice) || unitPrice < 0 || unitPrice > 10000000) throw new Error('Invalid line item unitPrice.');
+      return { description, quantity, unitPrice };
+    });
+    const taxRate = Number.isFinite(Number(parsed.taxRate ?? 0)) && Number(parsed.taxRate ?? 0) >= 0 && Number(parsed.taxRate ?? 0) <= 100
+      ? Number(parsed.taxRate ?? 0)
+      : 0;
+    const discountValue = Number.isFinite(Number(parsed.discountValue ?? 0)) && Number(parsed.discountValue ?? 0) >= 0 && Number(parsed.discountValue ?? 0) <= 10000000
+      ? Number(parsed.discountValue ?? 0)
+      : 0;
+    return {
+      invoiceNumber: clean(parsed.invoiceNumber, 64) || 'WP-2026-001',
+      issueDate,
+      dueDate,
+      currency,
+      language,
+      status,
+      seller: { name: clean(parsed.seller?.name, 120) || 'Independent Engineer', email: '', address: '', taxId: '' },
+      client: { name: clean(parsed.client?.name, 120) || 'Client Organization', email: '', address: '', taxId: '' },
+      items,
+      discountType: 'PERCENT',
+      discountValue,
+      taxRate,
+      paymentDetails: '',
+      notes: clean(parsed.notes, 1000),
+      proofDigest: clean(parsed.proofDigest, 80),
+    };
+  }
+
+  function showImportBanner(message, isError) {
+    const banner = $('workproof-import-banner');
+    banner.textContent = '';
+    banner.className = isError ? 'import-banner error' : 'import-banner';
+    const textSpan = document.createElement('span');
+    textSpan.textContent = message;
+    const btnWrap = document.createElement('span');
+    btnWrap.style.display = 'inline-flex';
+    btnWrap.style.gap = '6px';
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'btn';
+    clearBtn.style.padding = '3px 9px';
+    clearBtn.textContent = 'Dismiss & Clear Hash';
+    clearBtn.addEventListener('click', () => {
+      banner.hidden = true;
+      try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch {}
+    });
+    btnWrap.appendChild(clearBtn);
+    banner.appendChild(textSpan);
+    banner.appendChild(btnWrap);
+    banner.hidden = false;
+  }
+
+  function tryImportFromHash() {
+    if (!window.location.hash || !window.location.hash.startsWith('#workproof=')) return false;
+    try {
+      const imported = parseWorkProofHash(window.location.hash);
+      if (!imported) return false;
+      loadIntoForm(imported);
+      const digestNote = imported.proofDigest ? ` · Proof ${imported.proofDigest.slice(0, 19)}…` : '';
+      showImportBanner(
+        `Imported ${imported.items.length} billable item(s) from WorkProof (${imported.currency}${digestNote}) — 100% browser-local URL hash handoff.`,
+        false
+      );
+      return true;
+    } catch (err) {
+      showImportBanner(
+        `Ignored invalid #workproof handoff: ${err instanceof Error ? err.message : String(err)}`,
+        true
+      );
+      return false;
+    }
+  }
+
+  window.addEventListener('hashchange', tryImportFromHash);
+
+  // Boot with WorkProof hash handoff if present, otherwise realistic cross-border sample
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
     ledger = Array.isArray(saved) && saved.length > 0 ? saved : SAMPLES.map((s) => JSON.parse(JSON.stringify(s)));
   } catch {
     ledger = SAMPLES.map((s) => JSON.parse(JSON.stringify(s)));
   }
-  loadIntoForm(SAMPLES[0]);
+  if (!tryImportFromHash()) {
+    loadIntoForm(SAMPLES[0]);
+  }
   renderLedger();
 })();
 </script>
